@@ -6,29 +6,40 @@ namespace Conao3\Leanfran;
 
 use Closure;
 use Conao3\Leanfran\Embed\Block;
+use Conao3\Leanfran\Embed\Files;
+use Conao3\Leanfran\Embed\Manifest;
 use Conao3\Leanfran\Embed\Project;
+use Conao3\Leanfran\Embed\Stale;
 use Conao3\Leanfran\Embed\Status;
 use Conao3\Leanfran\Verify\Declaration;
 use Conao3\Leanfran\Verify\Discover;
 use Conao3\Leanfran\Verify\Inputs;
 use Conao3\Leanfran\Verify\Objects;
+use Conao3\Leanfran\Verify\Property;
 use Conao3\Leanfran\Verify\PropertyFailure;
 use Conao3\Leanfran\Verify\Signature;
 use Conao3\Leanfran\Verify\Type;
+use Conao3\Leanfran\Verify\Wrappers;
 use ReflectionClass;
 use ReflectionFunction;
+use ReflectionMethod;
 use RuntimeException;
-use Throwable;
 
 /** Tests PHP functions against their generated Lean specifications. */
 final class Verify
 {
-    /** Runs a reproducible property check for a modeled function. */
-    public static function checkModel(callable $f, int $runs = 200, int $seed = 1): void
+    private const MAX_RUNS = 2_147_483_647;
+    private const SHRINK_CALLS = 1000;
+    private const SHRINK_DRAFTS = 10_000;
+
+    /**
+     * Runs a reproducible property check for a modeled function on inputs that satisfy its requires.
+     * LEANFRAN_RUNS and LEANFRAN_SEED replace the defaults of 200 runs and the seed 1.
+     */
+    public static function checkModel(callable $f, ?int $runs = null, ?int $seed = null): void
     {
-        if ($runs < 1 || $runs > intdiv(PHP_INT_MAX, 100)) {
-            throw new \InvalidArgumentException('runs must be positive and leave room for 100 attempts per run');
-        }
+        $runs = self::setting($runs, 'runs', 'LEANFRAN_RUNS', 200, 1, self::MAX_RUNS);
+        $seed = self::setting($seed, 'seed', 'LEANFRAN_SEED', 1, 0, PHP_INT_MAX);
         $call = Closure::fromCallable($f);
         $reflection = new ReflectionFunction($call);
         $class = $reflection->getClosureScopeClass();
@@ -38,12 +49,24 @@ final class Verify
             throw new \InvalidArgumentException("$name: expected a callable with a Model attribute");
         }
         $project = self::project($file);
-        $declaration = Discover::project($project)->models[strtolower($name)] ?? throw new RuntimeException(
-            "$name: model source is outside the scanned Composer paths",
+        $declaration = Discover::project($project, names: false)->models[strtolower(
+            $name,
+        )] ?? throw new RuntimeException("$name: no Model attribute found in $file");
+        $block = $declaration->block ?? throw new RuntimeException(
+            "$name: no Lean block for the specs in " . Manifest::FILE . "; run 'leanfran --lang php sync'",
         );
+        if (!Status::fresh($project, $block)) {
+            Stale::stop($block->name, "$project->root/$block->file");
+        }
+        if (Stale::replaced($project->root)) {
+            throw new LeanBlockStale(
+                "leanfran: the generated PHP of the Lean block $block->name takes effect when the program starts again",
+            );
+        }
         $objects = new Objects($project);
         [$types] = new Signature($project->root, $declaration, $objects)->read();
-        self::run($call, $project, $declaration, new Inputs($objects, $seed), array_values($types), $runs, $seed);
+        $property = self::property($call, $project, $block, $declaration, $seed);
+        self::run($property, $declaration->name, new Inputs($objects, $seed), array_values($types), $runs, $seed);
     }
 
     /** Tests each modeled method declared by the class. */
@@ -53,6 +76,7 @@ final class Verify
             throw new \InvalidArgumentException("Unknown model class $class");
         }
         $reflection = new ReflectionClass($class);
+        $failures = [];
         foreach ($reflection->getMethods() as $method) {
             if (
                 $method->getDeclaringClass()->name !== $reflection->name
@@ -63,37 +87,71 @@ final class Verify
             if (!$method->isStatic()) {
                 throw new \InvalidArgumentException("$class::{$method->name}: expected a static model method");
             }
-            self::checkModel($method->getClosure());
+            try {
+                self::checkModel($method->getClosure());
+            } catch (LeanBlockStale $error) {
+                throw $error;
+            } catch (RuntimeException $error) {
+                $failures[] = $error;
+            }
         }
+        if (count($failures) === 1) {
+            throw $failures[0];
+        }
+        if ($failures !== []) {
+            throw new RuntimeException(implode("\n", array_map(
+                static fn(RuntimeException $error) => $error->getMessage(),
+                $failures,
+            )));
+        }
+    }
+
+    private static function setting(
+        ?int $value,
+        string $argument,
+        string $variable,
+        int $default,
+        int $least,
+        int $most,
+    ): int {
+        $text = getenv($variable);
+        if ($value === null && ($text === false || $text === '')) {
+            return $default;
+        }
+        $name = $value === null ? $variable : $argument;
+        $given = $value === null ? (string) $text : (string) $value;
+        $number = preg_match('/\A[0-9]+\z/', $given) === 1
+            ? filter_var(ltrim($given, '0') ?: '0', FILTER_VALIDATE_INT)
+            : false;
+        if (is_int($number) && $least <= $number && $number <= $most) {
+            return $number;
+        }
+        $shown = $value === null
+            ? json_encode($given, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE)
+            : $given;
+        throw new \InvalidArgumentException(
+            "leanfran: $name must be a decimal number between $least and $most (got $shown)",
+        );
     }
 
     private static function project(string $file): Project
     {
-        $dir = dirname($file);
-        while (!is_file("$dir/composer.json")) {
-            $parent = dirname($dir);
-            if ($parent === $dir) {
-                throw new RuntimeException("$file: no enclosing Composer project");
-            }
-            $dir = $parent;
+        $root = Files::root($file);
+        if ($root === null) {
+            throw new RuntimeException("$file: no leanfran.toml or composer.json in a directory above it");
         }
-        return Project::load($dir);
+        $sources = array_column(Manifest::read($root)->blocks ?? [], 'source');
+        return Project::fromSources($root, $sources, $file);
     }
 
-    /**
-     * @param Closure(mixed...): mixed $call
-     * @param list<Type> $types
-     */
-    private static function run(
-        Closure $call,
+    /** @param Closure(mixed...): mixed $function */
+    private static function property(
+        Closure $function,
         Project $project,
+        Block $block,
         Declaration $model,
-        Inputs $generator,
-        array $types,
-        int $runs,
         int $seed,
-    ): void {
-        $block = $model->block ?? throw new RuntimeException("$model->name: missing spec block");
+    ): Property {
         $oracles = self::oracles($project, $block);
         $requires = self::oracle($oracles, $model, $model->requires);
         $refines = self::oracle($oracles, $model, $model->refines);
@@ -104,52 +162,98 @@ final class Verify
         if ($refines === null && $ensures === []) {
             throw new \InvalidArgumentException("$model->name: property checks require refines or ensures");
         }
+        return new Property($function, $model, $requires, $refines, $ensures, $seed);
+    }
+
+    /** @param list<Type> $types */
+    private static function run(
+        Property $property,
+        string $name,
+        Inputs $inputs,
+        array $types,
+        int $runs,
+        int $seed,
+    ): void {
         $accepted = 0;
-        $limit = $runs * 100;
-        for ($attempt = 0; $attempt < $limit && $accepted < $runs; $attempt++) {
-            try {
-                $input = $generator->candidate($types, $attempt);
-            } catch (ValidationError) {
-                continue;
+        $rejected = 0;
+        for ($attempt = 0; $accepted < $runs; $attempt++) {
+            if ($rejected > ($runs * 100)) {
+                throw new RuntimeException("$name: only $accepted of $runs inputs satisfied requires (seed $seed)");
             }
-            if ($requires !== null && !self::predicate($requires(...$input), $model->requires)) {
-                continue;
+            $draft = $inputs->draft($types, $attempt);
+            $result = self::test($property, $inputs, $types, $draft, $accepted);
+            if ($result instanceof PropertyFailure) {
+                throw self::shrink($property, $inputs, $types, $draft, $result);
             }
-            $accepted++;
-            try {
-                $actual = $call(...$input);
-            } catch (Throwable $cause) {
-                $label = $refines === null ? (string) array_key_first($ensures) : 'refines';
-                $expected = $refines === null ? true : $refines(...$input);
-                throw new PropertyFailure($model->name, $label, $seed, $input, $cause, $expected, $cause);
-            }
-            if ($refines !== null) {
-                $expected = $refines(...$input);
-                if (!self::same($actual, $expected)) {
-                    throw new PropertyFailure($model->name, 'refines', $seed, $input, $actual, $expected);
-                }
-            }
-            foreach ($ensures as $label => $ensure) {
-                $holds = $ensure(...[...$input, $actual]);
-                if (!self::predicate($holds, $model->ensures[$label])) {
-                    throw new PropertyFailure($model->name, $label, $seed, $input, $actual, true, predicate: false);
-                }
+            if ($result) {
+                $accepted++;
+            } else {
+                $rejected++;
             }
         }
-        if ($accepted < $runs) {
-            throw new RuntimeException(
-                "$model->name: collected $accepted of $runs inputs in $limit attempts (seed=$seed)",
-            );
+    }
+
+    /**
+     * @param list<Type> $types
+     * @param list<mixed> $draft
+     */
+    private static function test(
+        Property $property,
+        Inputs $inputs,
+        array $types,
+        array $draft,
+        int $run,
+    ): PropertyFailure|bool {
+        try {
+            $input = $inputs->build($types, $draft);
+        } catch (ValidationError) {
+            return false;
         }
+        return $property->test($input, $run);
+    }
+
+    /**
+     * Replaces the input of a failure by simpler inputs that fail the same specification.
+     *
+     * @param list<Type> $types
+     * @param list<mixed> $draft
+     */
+    private static function shrink(
+        Property $property,
+        Inputs $inputs,
+        array $types,
+        array $draft,
+        PropertyFailure $failure,
+    ): PropertyFailure {
+        $limit = $property->calls + self::SHRINK_CALLS;
+        $drafts = 0;
+        for ($i = 0, $same = 0; $same < count($types); $i = ($i + 1) % count($types)) {
+            $same++;
+            do {
+                $smaller = null;
+                foreach ($inputs->simpler($types, $draft, $i) as $candidate) {
+                    if ($property->calls >= $limit || $drafts++ >= self::SHRINK_DRAFTS) {
+                        return $failure;
+                    }
+                    $result = self::test($property, $inputs, $types, $candidate, $failure->run);
+                    if (
+                        $result instanceof PropertyFailure
+                        && $result->label === $failure->label
+                        && $result->specFailed === $failure->specFailed
+                    ) {
+                        [$smaller, $failure, $same] = [$candidate, $result, 0];
+                        break;
+                    }
+                }
+                $draft = $smaller ?? $draft;
+            } while ($smaller !== null);
+        }
+        return $failure;
     }
 
     /** @return array<string, Closure> */
     private static function oracles(Project $project, Block $block): array
     {
-        $changes = Status::changes($project);
-        if ($changes !== []) {
-            throw new RuntimeException('Run leanfran sync before testing models. ' . $changes[0]);
-        }
         $trait = "$block->name\\Functions";
         if (!trait_exists($trait)) {
             throw new RuntimeException("$trait: generated trait must be available to Composer autoload");
@@ -158,16 +262,13 @@ final class Verify
         if ($facade->getFileName() !== "$project->root/$block->output/Functions.php") {
             throw new RuntimeException("$trait: expected the generated trait from $block->output/Functions.php");
         }
-        $prefix = "Lean `$block->module.";
+        $internal = "$block->name\\Internal\\Lean" . basename($block->output);
         $oracles = [];
-        foreach ($facade->getMethods() as $method) {
-            $doc = $method->getDocComment();
-            if (
-                $doc !== false
-                && preg_match('~^\h*(?:/\*\*|\*) ' . preg_quote($prefix, '~') . '(.+?) : ~m', $doc, $match) === 1
-            ) {
-                $oracles[$match[1]] = $method->getClosure();
-            }
+        foreach (Wrappers::of($block, $trait) as $name => $method) {
+            $spec = "spec_{$method->name}";
+            $oracles[$name] = method_exists($internal, $spec)
+                ? new ReflectionMethod($internal, $spec)->getClosure()
+                : $method->getClosure();
         }
         return $oracles;
     }
@@ -185,39 +286,5 @@ final class Verify
             : $oracles[$spec] ?? throw new RuntimeException(
                 "$model->name: no generated PHP wrapper for Lean spec $spec",
             );
-    }
-
-    private static function predicate(mixed $value, ?string $spec): bool
-    {
-        return is_bool($value) ? $value : throw new RuntimeException("Lean predicate $spec must return Bool");
-    }
-
-    private static function same(mixed $actual, mixed $expected): bool
-    {
-        if ($actual === $expected) {
-            return true;
-        }
-        if ($actual instanceof \GMP || $expected instanceof \GMP) {
-            return (
-                (is_int($actual) || $actual instanceof \GMP)
-                && (is_int($expected) || $expected instanceof \GMP)
-                && gmp_cmp($actual, $expected) === 0
-            );
-        }
-        if (is_object($actual) && is_object($expected) && $actual::class === $expected::class) {
-            if ($actual instanceof \UnitEnum) {
-                return false;
-            }
-            return self::same(get_object_vars($actual), get_object_vars($expected));
-        }
-        if (is_array($actual) && is_array($expected) && array_keys($actual) === array_keys($expected)) {
-            foreach ($actual as $key => $value) {
-                if (!self::same($value, $expected[$key])) {
-                    return false;
-                }
-            }
-            return true;
-        }
-        return false;
     }
 }
